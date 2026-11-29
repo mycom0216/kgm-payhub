@@ -12,9 +12,9 @@ DB 연결만 있으면 단독으로 실행/테스트할 수 있다.
 from __future__ import annotations
 
 import sqlite3
-import uuid
 from dataclasses import dataclass
 
+from .gateway import Gateway, GatewayError, GatewayRequest, MockGateway
 from .security import hash_phone
 
 # ---------------------------------------------------------------------
@@ -60,8 +60,10 @@ class PaymentResult:
 class PaymentService:
     """결제 업무 로직 모음. DB 연결(conn)을 주입받아 사용한다."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, gateway: Gateway | None = None) -> None:
         self.conn = conn
+        # 외부 승인 기관과의 통신은 gateway 뒤에 숨긴다. 지정하지 않으면 모의 게이트웨이를 쓴다.
+        self.gateway: Gateway = gateway or MockGateway()
 
     # -----------------------------------------------------------------
     # 가맹점 등록
@@ -159,9 +161,18 @@ class PaymentService:
             if fail_code:
                 return self._fail(payment_id, fail_code)
 
-        # 외부 통신사/카드사 승인을 흉내 낸다. 실서비스에서는 여기서
-        # 외부 API 를 호출한다. 이 프로젝트에서는 항상 승인한다.
-        pg_tid = f"KGM{uuid.uuid4().hex[:16].upper()}"
+        # 외부 기관(카드사·통신사)에 승인을 요청한다.
+        try:
+            result = self.gateway.authorize(GatewayRequest(
+                payment_id=payment_id, method_code=pay["method_code"],
+                amount=pay["amount"], phone_hash=pay["phone_hash"]))
+        except GatewayError:
+            # 통신 장애: 승인 여부를 확정할 수 없으므로 실패로 처리한다.
+            # (실서비스에서는 '망취소'로 기관 쪽 승인 여부를 정리하는 절차가 추가로 필요하다.)
+            return self._fail(payment_id, "GATEWAY_ERROR")
+        if not result.approved:
+            return self._fail(payment_id, result.fail_code or "GATEWAY_DECLINED")
+        pg_tid = result.tid
 
         with self.conn:
             self.conn.execute(
@@ -228,6 +239,14 @@ class PaymentService:
         new_status = "CANCELED" if cancel_amount == remaining else "PARTIAL_CANCELED"
         self._transition(pay, new_status, reason, apply=False)  # 먼저 전이 가능 여부만 검사
 
+        # 외부 기관 취소를 먼저 성공시킨 뒤에 우리 DB 를 바꾼다.
+        # (순서가 반대면 DB 는 취소인데 기관은 승인 상태로 남는 불일치가 생긴다.)
+        try:
+            self.gateway.cancel(pay["pg_tid"], cancel_amount)
+        except GatewayError as exc:
+            raise PaymentError("GATEWAY_CANCEL_FAILED",
+                               "승인 기관 취소에 실패했습니다. 잠시 후 다시 시도하세요.") from exc
+
         with self.conn:
             self.conn.execute(
                 "UPDATE payment SET canceled_amount = canceled_amount + ?, status = ? "
@@ -277,6 +296,75 @@ class PaymentService:
         except sqlite3.IntegrityError as exc:
             raise PaymentError("ALREADY_SETTLED", "이미 정산한 기간입니다.") from exc
         return {"gross": gross, "fee": fee, "net": net}
+
+    # -----------------------------------------------------------------
+    # 조회 (가맹점 본인의 거래만 볼 수 있다)
+    # -----------------------------------------------------------------
+    _DETAIL_SQL = (
+        "SELECT p.payment_id, o.merchant_order_no, p.method_code, p.status, p.amount,"
+        "       p.canceled_amount, p.pg_tid, p.fail_code, p.approved_at, p.created_at"
+        " FROM payment p JOIN orders o ON o.order_id = p.order_id"
+    )
+
+    def assert_owner(self, merchant_id: str, payment_id: int) -> None:
+        """payment_id 가 merchant_id 의 거래가 아니면 '없는 거래'로 응답한다.
+
+        남의 거래를 '권한 없음(403)'이 아니라 '없음(404)'으로 답해, 다른 가맹점의
+        결제 ID 가 존재하는지 짐작하지 못하게 한다.
+        """
+        row = self.conn.execute(
+            "SELECT 1 FROM payment p JOIN orders o ON o.order_id = p.order_id"
+            " WHERE p.payment_id = ? AND o.merchant_id = ?", (payment_id, merchant_id)
+        ).fetchone()
+        if row is None:
+            raise PaymentError("PAYMENT_NOT_FOUND", "결제를 찾을 수 없습니다.")
+
+    def get_payment_detail(self, merchant_id: str, payment_id: int) -> dict:
+        """거래 1건의 상세를 돌려준다."""
+        self.assert_owner(merchant_id, payment_id)
+        row = self.conn.execute(self._DETAIL_SQL + " WHERE p.payment_id = ?",
+                                (payment_id,)).fetchone()
+        return dict(row)
+
+    def list_payments(self, merchant_id: str, status: str | None = None,
+                      date_from: str | None = None, date_to: str | None = None,
+                      limit: int = 50, offset: int = 0) -> dict:
+        """기간·상태로 거래 목록을 조회한다. 최신순, 페이지 단위."""
+        limit = max(1, min(limit, 200))   # 한 번에 너무 많이 가져가지 못하게 상한을 둔다.
+        offset = max(0, offset)
+        where, args = ["o.merchant_id = ?"], [merchant_id]
+        if status:
+            where.append("p.status = ?")
+            args.append(status)
+        if date_from:
+            where.append("date(p.created_at) >= ?")
+            args.append(date_from)
+        if date_to:
+            where.append("date(p.created_at) <= ?")
+            args.append(date_to)
+        clause = " WHERE " + " AND ".join(where)   # 값은 모두 ? 로 바인딩 (SQL 인젝션 방지)
+        total = self.conn.execute(
+            "SELECT COUNT(*) FROM payment p JOIN orders o ON o.order_id = p.order_id" + clause,
+            args).fetchone()[0]
+        rows = self.conn.execute(
+            self._DETAIL_SQL + clause + " ORDER BY p.payment_id DESC LIMIT ? OFFSET ?",
+            [*args, limit, offset]).fetchall()
+        return {"total": total, "limit": limit, "offset": offset,
+                "items": [dict(r) for r in rows]}
+
+    def list_events(self, merchant_id: str, payment_id: int) -> list[dict]:
+        """결제 상태 변경 이력을 시간순으로 돌려준다."""
+        self.assert_owner(merchant_id, payment_id)
+        rows = self.conn.execute(
+            "SELECT from_status, to_status, reason, created_at FROM payment_event"
+            " WHERE payment_id = ? ORDER BY event_id", (payment_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_merchant_auth(self, merchant_id: str) -> sqlite3.Row | None:
+        """인증에 필요한 가맹점 정보(서명 키 해시, 상태)를 읽는다."""
+        return self.conn.execute(
+            "SELECT merchant_id, secret_hash, status FROM merchant WHERE merchant_id = ?",
+            (merchant_id,)).fetchone()
 
     # -----------------------------------------------------------------
     # 내부 도우미

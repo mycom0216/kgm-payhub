@@ -31,19 +31,20 @@ FR = [
     ("FR-06", "승인 처리", "승인 시 PG 거래번호(KGM…) 발급, 상태 APPROVED", "필수", "완료"),
     ("FR-07", "전체·부분 취소", "취소 가능 금액 초과 불가, 환불 이력 기록", "필수", "완료"),
     ("FR-08", "상태 전이·이력", "허용된 전이만 가능, 모든 변경을 이력 테이블에 기록", "필수", "완료"),
-    ("FR-09", "요청 서명 검증", "HMAC-SHA256 으로 위변조 탐지 (API 연동 예정)", "필수", "부분"),
-    ("FR-10", "웹훅 결과 통지", "승인·취소 결과를 가맹점 URL 로 전송, 실패 시 재시도", "선택", "예정"),
+    ("FR-09", "요청 서명 검증", "HMAC-SHA256 서명, 5분 시각 제한, 재전송 차단 (모든 API 적용)", "필수", "완료"),
+    ("FR-10", "웹훅 결과 통지", "승인·실패·취소를 가맹점 URL 로 서명 전송, 5회 지수 백오프 재시도, SSRF 차단", "선택", "완료"),
     ("FR-11", "기간별 정산", "수단별 수수료 차감, 같은 기간 이중 정산 금지", "필수", "완료"),
-    ("FR-12", "거래 조회 API", "가맹점이 기간·상태로 거래 내역 조회", "선택", "예정"),
+    ("FR-12", "거래 조회 API", "본인 거래만 목록(기간·상태·페이지)·상세·이력 조회", "선택", "완료"),
 ]
+TESTS = 39  # python -m unittest 로 확인한 테스트 개수 (결과가 바뀌면 함께 고친다)
 NFR = [
     ("NFR-01", "성능", "승인 API 응답 p95 1초 이내 (목표)", "측정 예정"),
     ("NFR-02", "정합성", "주문·결제·이력은 한 트랜잭션, 실패 시 전부 롤백", "완료"),
     ("NFR-03", "보안", "비밀키·휴대폰번호는 해시만 저장, 서명 비교는 상수 시간", "완료"),
     ("NFR-04", "감사 추적", "모든 상태 변경을 payment_event 에 영구 기록", "완료"),
     ("NFR-05", "확장성", "SQLite → MySQL 로 교체 가능한 SQL 표준 사용", "설계 반영"),
-    ("NFR-06", "품질", "핵심 업무 규칙은 단위 테스트로 자동 검증 (13건)", "완료"),
-    ("NFR-07", "가용성", "목표 99.9% — 헬스체크 /health 제공", "일부"),
+    ("NFR-06", "품질", "업무 규칙·API·인증·웹훅을 자동 테스트로 검증 (39건)", "완료"),
+    ("NFR-07", "가용성", "목표 99.9% — 헬스체크 /health 제공, 웹훅 재시도", "일부"),
 ]
 
 # (회사/출처, 직무, 요구 경력, 핵심 요구 기술·업무, 시사점)
@@ -174,6 +175,21 @@ def verify_signature(secret, payload, signature) -> bool:
     return hmac.compare_digest(expected, signature)'''
 
 
+RETRY_CODE = '''for attempt in range(1, self.max_attempts + 1):
+    ts = str(int(self.clock()))          # 재시도마다 새 시각으로 서명한다
+    headers = {"X-KGM-Timestamp": ts,
+               "X-KGM-Signature": make_signature(secret_hash, f"{ts}.{body}")}
+    try:
+        http_status = self.sender(url, body, headers)
+    except Exception:                    # 통신 실패 · SSRF 차단도 재시도 대상
+        http_status = None
+    self._record(log_id, attempt, http_status)      # webhook_log 에 매 시도 기록
+    if http_status is not None and 200 <= http_status < 300:
+        return
+    if attempt < self.max_attempts:
+        self.sleep(self.base_delay * (2 ** (attempt - 1)))   # 1s, 2s, 4s, 8s'''
+
+
 def toc_for(doc, items):
     """표지 다음 장에 목차를 넣는다."""
     doc.toc(items)
@@ -206,14 +222,14 @@ def build_proposal():
         "범위 안: 가맹점, 결제수단 4종, 승인/취소, 한도, 정산, REST API",
         "  범위 밖: 실제 카드사·통신사 연동, 실제 PG 인증, 화면(UI)",
     ])
-    d.table("핵심 기능", ["ID", "기능", "설명", "구현"], [[r[0], r[1], r[2], r[4]] for r in FR[:8]],
-            [1.0, 2.8, 7.0, 1.5], font=12, per_slide=8)
+    d.table("핵심 기능", ["ID", "기능", "설명", "구현"], [[r[0], r[1], r[2], r[4]] for r in FR],
+            [1.0, 2.6, 7.7, 1.0], font=12, per_slide=6)
     d.image("시스템 구성", str(IMG / "architecture.png"), "가맹점 → REST API → 결제 서비스 → DB / 외부 승인(모의)")
     d.table("기술 스택", ["영역", "선택", "이유"], [
         ["언어", "Python 3.14", "가독성이 높고 표준 라이브러리(sqlite3, hmac)만으로 핵심 구현 가능"],
         ["API", "FastAPI + Pydantic", "요청 검증·Swagger 문서 자동 생성"],
         ["DB", "SQLite → MySQL 이전 가능", "개발은 가볍게, 운영은 MySQL 을 가정한 표준 SQL"],
-        ["테스트", "unittest (13건)", "외부 설치 없이 실행, 업무 규칙을 코드로 문서화"],
+        ["테스트", "unittest (39건)", "외부 설치 없이 실행, 업무 규칙·API·인증·웹훅을 코드로 문서화"],
         ["문서", "python-pptx, matplotlib", "ERD·순서도·문서를 코드로 재생성 가능"],
     ], [2.0, 3.5, 6.8], font=13)
     d.table("채용공고 기반 근거 (일부)", ["출처", "직무", "경력", "핵심 요구"],
@@ -237,11 +253,11 @@ def build_proposal():
         "리스크 3. 일정 → 핵심 기능을 먼저 구현해 위험 축소",
     ])
     d.bullets("제출 후 계획", [
-        "12/5~ REST API 에 HMAC 서명 검증 연결 (FR-09)",
-        "웹훅 발송·재시도, 거래 조회 API 구현 (FR-10, FR-12)",
+        "완료(11/30): 서명 검증 연동, 웹훅 발송·재시도, 거래 조회·정산·가맹점 등록 API",
         "SQLite → MySQL 전환 점검과 성능 측정 (NFR-01)",
+        "실제 승인 기관 연동: 가맹점 계약·연동 규격서를 받은 뒤 Gateway 구현체만 교체",
         "발표자료 보완 후 최종 공개",
-    ])
+    ], note="승인 기관(카드사·통신사) 호출은 Gateway 인터페이스 뒤에 분리되어 있고, 현재 구현체는 모의입니다.")
     d.save(str(OUT / "01_기획서_초안.pptx"))
 
 
@@ -339,25 +355,66 @@ def build_spec():
         ["FR-09", "서명이 다르면 검증 실패", "test_signature_roundtrip_and_tamper_detection"],
         ["FR-05", "휴대폰 결제에 번호 없으면 PHONE_REQUIRED", "test_mobile_requires_phone"],
     ], [1.3, 5.6, 5.4], font=11, per_slide=7, mono_cols=(2,))
+    d.table("인수 기준 ↔ 테스트 (API·웹훅)", ["ID", "인수 기준", "테스트 함수"], [
+        ["FR-09", "본문을 바꾸면 BAD_SIGNATURE", "test_tampered_body_is_rejected"],
+        ["FR-09", "301초 지난 요청은 STALE_REQUEST", "test_stale_timestamp_is_rejected"],
+        ["FR-09", "같은 서명 재전송은 REPLAYED_REQUEST", "test_replayed_request_is_rejected"],
+        ["FR-10", "실패 2회 후 성공, 대기 1s→2s", "test_retries_with_exponential_backoff_until_success"],
+        ["FR-10", "5회 실패해도 결제 결과는 유지", "test_gives_up_after_max_attempts_and_logs_it"],
+        ["FR-10", "내부망·http 주소는 등록 거부", "test_webhook_url_validation_blocks_ssrf_targets"],
+        ["FR-12", "남의 결제는 404, 목록에 섞이지 않음", "test_other_merchant_cannot_see_or_touch_payment"],
+    ], [1.3, 5.2, 5.8], font=11, per_slide=7, mono_cols=(2,))
     d.table("비기능 요구사항", ["ID", "구분", "내용", "상태"], [list(r) for r in NFR],
             [1.2, 1.6, 7.6, 1.9], font=12, per_slide=7)
     d.table("오류 코드 명세", ["코드", "HTTP", "의미"], [
+        ["BAD_SIGNATURE", "401", "서명 불일치 (가맹점 ID 가 없어도 같은 응답)"],
+        ["STALE_REQUEST", "401", "요청 시각이 ±300초를 벗어남"],
+        ["REPLAYED_REQUEST", "401", "이미 처리한 서명의 재전송"],
         ["MERCHANT_NOT_FOUND", "404", "등록되지 않은 가맹점"],
         ["MERCHANT_SUSPENDED", "403", "정지된 가맹점"],
+        ["PAYMENT_NOT_FOUND", "404", "없는 결제 (남의 결제도 동일 응답)"],
         ["METHOD_UNAVAILABLE", "400", "사용할 수 없는 결제수단"],
         ["INVALID_AMOUNT", "400", "금액이 0 이하"],
         ["PHONE_REQUIRED", "400", "휴대폰 결제인데 번호 없음"],
         ["DUPLICATE_ORDER", "409", "이미 접수된 주문번호"],
         ["INVALID_STATE", "409", "허용되지 않는 상태 변경"],
         ["CANCEL_EXCEEDS", "400", "취소 가능 금액 초과"],
+        ["GATEWAY_CANCEL_FAILED", "502", "승인 기관 취소 실패 (결제는 승인 상태 유지)"],
         ["ALREADY_SETTLED", "409", "이미 정산한 기간"],
-    ], [4.2, 1.4, 6.7], font=12, per_slide=9, mono_cols=(0,))
+    ], [4.2, 1.4, 6.7], font=11, per_slide=7, mono_cols=(0,))
     d.table("API 명세", ["메서드", "경로", "설명", "응답"], [
+        ["POST", "/admin/merchants", "가맹점 등록, 비밀키 1회 발급 (관리 토큰)", "201 {merchant_id, secret}"],
         ["POST", "/payments", "결제 접수 (READY)", "201 {payment_id}"],
         ["POST", "/payments/{id}/approve", "승인 (FAILED 일 수 있음)", "200 {status, pg_tid …}"],
-        ["POST", "/payments/{id}/cancel", "전체/부분 취소", "200 {status, canceled_amount}"],
+        ["POST", "/payments/{id}/cancel", "전체/부분 취소 (본문 생략=전체)", "200 {status, canceled_amount}"],
+        ["GET", "/payments", "목록: status·date_from·date_to·limit·offset", "200 {total, items}"],
+        ["GET", "/payments/{id}", "거래 상세", "200 {…}"],
+        ["GET", "/payments/{id}/events", "상태 변경 이력", "200 [{…}]"],
+        ["POST", "/settlements", "기간 정산 (기간당 1회)", "201 {gross, fee, net}"],
         ["GET", "/health", "생존 확인", "200 {status: ok}"],
-    ], [1.3, 4.0, 3.9, 3.1], font=13, mono_cols=(0, 1))
+    ], [1.3, 3.8, 4.6, 2.6], font=11, per_slide=5, mono_cols=(0, 1))
+    d.code("인증 명세 (모든 가맹점 API)", '''# 가맹점이 보내는 헤더
+X-Merchant-Id: M0001
+X-Timestamp:   1800000000                 # 유닉스 초, 서버 시각과 ±300초 이내
+X-Signature:   HMAC-SHA256(signing_key, 서명 대상 문자열) 의 16진수
+
+# 서명 대상 문자열 (줄바꿈 \\n 으로 연결)
+{timestamp}\\n{METHOD}\\n{경로?쿼리}\\n{본문의 SHA-256}
+
+# signing_key = SHA-256(가맹점 secret)   ← 서버는 secret 원문을 저장하지 않는다
+# 같은 서명이 다시 오면 REPLAYED_REQUEST, 남의 결제는 PAYMENT_NOT_FOUND''',
+           "서명으로 위변조·재전송·경로 바꿔치기를 막는다", size=13)
+    d.code("웹훅 명세 (PG → 가맹점)", '''POST {가맹점 webhook_url}      # https 만 허용, 내부망 주소는 차단(SSRF)
+X-KGM-Event-Id:  evt_12              # 중복 수신 판별용 (같은 통지가 여러 번 올 수 있음)
+X-KGM-Timestamp: 1800000000
+X-KGM-Signature: HMAC-SHA256(signing_key, "{timestamp}.{본문}")
+
+{"event":"payment.approved", "payment_id":1, "status":"APPROVED",
+ "amount":10000, "canceled_amount":0, "pg_tid":"KGM...", "fail_code":null}
+
+# 이벤트: payment.approved / failed / canceled / partial_canceled
+# 2xx 가 아니면 1s·2s·4s·8s 간격으로 최대 5회 시도, 결과는 webhook_log 에 기록''',
+           "가맹점은 서명과 시각을 검증하고, event_id 로 중복을 걸러야 한다", size=13)
     d.table("변경 이력", ["버전", "일자", "내용"], [
         ["0.1", "2026-11-29", "초안 작성 (기획서 제출용)"],
         ["0.2", "예정", "웹훅·거래조회 상세 명세 추가"],
@@ -426,9 +483,9 @@ def build_schedule():
         ("문서 보강·발표", 6, 1, True)])
     d.table("단계별 산출물", ["단계", "산출물", "저장 위치"], [
         ["1", "기획서·분석서·명세서·데이터정의서·순서도 (PPTX/PDF)", "docs/pptx, docs/pdf"],
-        ["2", "schema.sql, payment_service.py, security.py, 테스트 13건", "src/, tests/"],
-        ["3", "api.py (FastAPI)", "src/kgm_payhub/"],
-        ["4", "웹훅·조회 코드, 로그", "src/kgm_payhub/"],
+        ["2", "schema.sql, payment_service.py, security.py, gateway.py", "src/kgm_payhub/"],
+        ["3", "api.py, auth.py (서명 인증), main.py, 자동 테스트 39건", "src/, tests/"],
+        ["4", "webhook.py (재시도·SSRF 차단), 조회·정산 API", "src/kgm_payhub/"],
         ["5", "성능·보안 점검 보고", "docs/"],
         ["6", "최종 발표자료", "docs/pptx, docs/pdf"],
     ], [1.2, 7.3, 3.8], font=13, mono_cols=(2,))
@@ -439,12 +496,15 @@ def build_schedule():
         ["2027-01-08", "검증 완료", "성능 p95 측정치, 보안 점검 체크리스트"],
         ["2027-01-15", "최종 공개", "발표자료 확정"],
     ], [2.2, 4.0, 6.1], font=13)
-    d.table("진행 현황 (2026-11-29)", ["항목", "상태", "근거"], [
+    d.table("진행 현황 (2026-11-30)", ["항목", "상태", "근거"], [
         ["DB 스키마 9개 테이블", "완료", "schema.sql"],
         ["결제 서비스(접수·승인·취소·정산)", "완료", "payment_service.py"],
-        ["단위 테스트", "완료", "13건 통과"],
-        ["REST API 기본 엔드포인트", "부분", "서명 검증 미연동"],
-        ["웹훅·거래 조회", "예정", "—"],
+        ["자동 테스트", "완료", "39건 통과"],
+        ["REST API (접수·승인·취소·조회·정산)", "완료", "api.py, 서명 검증 포함"],
+        ["요청 서명·재전송 방어", "완료", "auth.py"],
+        ["웹훅 발송·재시도·SSRF 차단", "완료", "webhook.py"],
+        ["MySQL 전환 검증·성능 측정", "예정", "NFR-01, NFR-05"],
+        ["실제 승인 기관 연동", "계약 필요", "Gateway 구현체 교체"],
     ], [5.0, 1.6, 5.7], font=13)
     d.table("위험과 대응", ["위험", "영향", "대응"], [
         ["일정 지연", "문서 품질 저하", "필수 요구를 먼저 구현, 선택 요구는 후순위"],
@@ -461,13 +521,14 @@ def build_portfolio():
     d = Doc("포트폴리오")
     d.cover("포트폴리오", f"{PROJECT} — 결제가 안전하게 끝나는 과정을 코드로", "06_PORTFOLIO")
     d.toc(["프로젝트 한눈에 보기", "문제 정의", "아키텍처", "핵심 구현 ① 상태 전이", "핵심 구현 ② 멱등성",
-           "핵심 구현 ③ 서명", "데이터 설계", "테스트와 검증", "배운 점", "다음 단계"])
+           "핵심 구현 ③ 서명", "핵심 구현 ④ 웹훅 재시도", "데이터 설계", "테스트와 검증", "배운 점",
+           "다음 단계"])
     d.bullets("프로젝트 한눈에 보기", [
         "한 줄 소개: 휴대폰·카드·계좌이체·가상계좌 결제를 접수부터 정산까지 처리하는 PG 백엔드",
         "기술: Python, FastAPI, SQLite(MySQL 이전 가능), unittest",
-        "규모: 테이블 9개, 서비스 로직 1 모듈, 단위 테스트 13건",
-        "차별점: 중복 요청 방지, 상태 전이 통제, 휴대폰 한도, 수단별 수수료 정산",
-    ], note="학습용 구현이며 실제 KG모빌리언스 시스템과 무관합니다.")
+        "규모: 테이블 9개, REST API 9개, 자동 테스트 39건",
+        "차별점: 중복 요청 방지, 상태 전이 통제, 휴대폰 한도, 서명·재전송 방어, 웹훅 재시도, 수단별 정산",
+    ], note="승인 기관 호출은 Gateway 로 분리되어 있고 현재는 모의 구현입니다. 실제 연동은 가맹점 계약 후 교체합니다.")
     d.bullets("문제 정의", [
         "결제는 '한 번만, 올바른 순서로, 정확한 금액으로' 처리되어야 한다",
         "네트워크 재시도 → 중복 결제 위험",
@@ -480,16 +541,20 @@ def build_portfolio():
     d.code("핵심 구현 ② 멱등성과 트랜잭션", IDEM_CODE,
            "재시도해도 결제는 한 건, 저장은 전부 성공 또는 전부 취소", size=12)
     d.code("핵심 구현 ③ 요청 서명", SIGN_CODE, "위변조 탐지 + 타이밍 공격 방지", size=13)
+    d.code("핵심 구현 ④ 웹훅 재시도", RETRY_CODE,
+           "일시 장애는 재시도로 흡수, 영구 실패는 로그로 남기고 결제 결과는 건드리지 않는다", size=12)
     d.image("데이터 설계 (ERD)", str(IMG / "erd.png"), "9개 테이블, 1:N 관계")
     d.code("테스트와 검증", '''$ python -m unittest discover -s tests -v
-test_card_payment_approve_and_cancel ........ ok
 test_idempotency_returns_same_payment ....... ok
 test_mobile_monthly_limit_fails_on_third .... ok
-test_partial_cancel_twice_then_full ......... ok
-test_settlement_applies_fee_by_method ....... ok
-... (13 tests)
-Ran 13 tests in 0.2s
-OK''', "2026-11-29 실행 결과. 한도·취소·정산·멱등성을 자동으로 검증", size=14)
+test_tampered_body_is_rejected .............. ok
+test_replayed_request_is_rejected ........... ok
+test_retries_with_exponential_backoff ....... ok
+test_other_merchant_cannot_see_or_touch ..... ok
+test_cancel_outage_keeps_payment_approved ... ok
+... (39 tests)
+Ran 39 tests in 9s
+OK''', "2026-11-30 실행 결과. 업무 규칙·인증·웹훅·장애 시 정합성을 자동으로 검증", size=14)
     d.bullets("배운 점", [
         "결제는 기능보다 '실패하는 경우'를 먼저 정의해야 안전해진다",
         "상태 전이를 데이터(표)로 두면 규칙과 코드가 분리되어 검증이 쉽다",
@@ -497,10 +562,10 @@ OK''', "2026-11-29 실행 결과. 한도·취소·정산·멱등성을 자동으
         "문서를 코드로 생성하면 변경 때 일관성을 유지하기 쉽다",
     ])
     d.bullets("다음 단계", [
-        "API 에 HMAC 서명 검증 연결",
-        "웹훅 발송·재시도와 거래 조회 API",
         "MySQL 전환 및 p95 응답 시간 측정",
-        "가상계좌 입금 대기 상태 추가",
+        "실제 승인 기관 연동: 가맹점 계약·규격서를 받은 뒤 Gateway 구현체 추가",
+        "승인 응답 유실에 대비한 망취소·대사(정산 대조) 절차",
+        "가상계좌 입금 대기 상태 추가, 웹훅 재처리 큐",
     ])
     d.save(str(OUT / "06_포트폴리오.pptx"))
 
@@ -577,13 +642,13 @@ def build_presentation():
         ["비기능 요구사항", str(len(NFR)), str(sum(1 for r in NFR if r[3] in ("완료",))),
          str(sum(1 for r in NFR if r[3] not in ("완료",)))],
     ], [4.0, 2.5, 2.5, 3.3], font=18)
-    d.code("검증 결과", "Ran 13 tests in 0.2s\nOK\n\n# 한도 · 취소 · 정산 · 멱등성 · 서명 위변조 탐지", size=18)
+    d.code("검증 결과", "Ran 39 tests in 9s\nOK\n\n# 한도 · 취소 · 정산 · 멱등성 · 서명 위변조·재전송 · 웹훅 재시도 · 기관 장애", size=18)
     d.gantt("추진 일정", ["~12/4", "12/5", "12/12", "12/19", "12/26", "1/2", "1/9"], [
         ("기획·분석·설계", 0, 1, True), ("핵심 구현 (선행)", 0, 1, False), ("API·서명 연동", 1, 2, False),
         ("웹훅·조회", 3, 2, False), ("검증", 4, 2, False), ("마무리", 6, 1, False)])
     d.bullets("정리", [
-        "핵심 결제 흐름은 이미 동작하고 테스트로 보호된다",
-        "남은 일: 서명 연동, 웹훅, 조회, MySQL 검증",
+        "접수·승인·취소·조회·정산 API 와 서명·웹훅까지 동작하고 테스트로 보호된다",
+        "남은 일: MySQL 검증·성능 측정, 계약 후 실제 승인 기관 연동",
         "채용공고는 검색 결과 기준 참고 자료이며 제출 전 원문 재확인 예정",
         "감사합니다",
     ])

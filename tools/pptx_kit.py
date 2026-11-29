@@ -108,7 +108,7 @@ class Doc:
         # 가짜 터미널 줄로 개발자스러운 분위기를 낸다.
         _rect(s, Inches(0.9), Inches(5.2), Inches(8.4), Inches(1.3), fill=PANEL, line=ACCENT)
         _text(s, Inches(1.1), Inches(5.3), Inches(8.0), Inches(1.1),
-              "$ python -m unittest discover -s tests\nRan 13 tests ... OK\n$ uvicorn kgm_payhub.api:app",
+              "$ python -m unittest discover -s tests\nRan 39 tests ... OK\n$ uvicorn kgm_payhub.main:app --app-dir src",
               size=14, color=ACCENT, font=MONO)
         _text(s, Inches(9.7), Inches(5.3), Inches(3.2), Inches(1.2),
               "2026.12 기획서 초안\nKG모빌리언스 결제시스템", size=13, color=MUTED,
