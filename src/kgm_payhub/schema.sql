@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS payment (
 CREATE INDEX IF NOT EXISTS ix_payment_order ON payment(order_id);
 CREATE INDEX IF NOT EXISTS ix_payment_status ON payment(status);
 
+-- payment는 현재 상태·누적 취소액을 읽기 쉽게 보관하고, payment_event는 앞으로 상태가 어떻게 바뀌는지 추적하는 이력이다.
 -- 5) 결제 상태 변경 이력 -----------------------------------------------
 CREATE TABLE IF NOT EXISTS payment_event (
     event_id        INTEGER PRIMARY KEY AUTOINCREMENT,

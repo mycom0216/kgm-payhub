@@ -18,5 +18,6 @@ def connect(db_path: str = ":memory:") -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, check_same_thread=False)
     # 컬럼 이름으로 접근(row["amount"])할 수 있게 한다.
     conn.row_factory = sqlite3.Row
+    # 최초 연결에 스키마를 적용한다. CREATE IF NOT EXISTS가 기존 테이블을 무조건 다시 만드는 것은 아니며 스키마 변경에는 별도 마이그레이션이 필요하다.
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     return conn
