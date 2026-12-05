@@ -119,6 +119,7 @@ class PaymentService:
             raise PaymentError("INVALID_AMOUNT", "결제 금액은 0보다 커야 합니다.")
 
         # (5) 휴대폰 결제는 번호가 반드시 필요하다.
+        # 휴대폰 결제에서만 월 사용액에 연결할 식별자가 필요하다. 번호 원문은 결제 레코드가 아닌 해시 계산에만 쓴다.
         phone_hash = None
         if method_code == "MOBILE":
             if not phone:
@@ -153,6 +154,7 @@ class PaymentService:
     def approve(self, payment_id: int) -> PaymentResult:
         """결제를 승인한다. 한도 초과 등은 FAILED 로 처리한다."""
         pay = self._get_payment(payment_id)
+        # 승인 요청 상태를 먼저 기록한다. 이후 한도 실패나 PG 거절도 상태표에 따라 FAILED로 이동한다.
         self._transition(pay, "REQUESTED", "승인 요청")
 
         # 휴대폰 결제는 1회/월 한도를 먼저 검사한다.
@@ -227,6 +229,7 @@ class PaymentService:
                reason: str = "고객 요청") -> PaymentResult:
         """승인된 결제를 취소한다. amount 를 생략하면 남은 금액 전체를 취소한다."""
         pay = self._get_payment(payment_id)
+        # 부분 취소 횟수와 관계없이 남은 금액은 원금에서 누적 취소액을 뺀 값이다. 인자를 생략하면 나머지 전부를 취소한다.
         remaining = pay["amount"] - pay["canceled_amount"]
         cancel_amount = remaining if amount is None else amount
 
@@ -281,6 +284,7 @@ class PaymentService:
             (merchant_id, period_start, period_end),
         ).fetchall()
 
+        # 여기서 gross는 승인 원금이 아니라 취소를 반영한 금액이다. 수수료를 뺀 최종 지급액은 별도다.
         gross = sum(r["net"] for r in rows)
         # 수수료는 원 단위 미만을 버린다(int). 정산 정책에 따라 반올림으로 바꿀 수 있다.
         fee = sum(int(r["net"] * r["fee_rate"]) for r in rows)
