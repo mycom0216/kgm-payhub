@@ -310,6 +310,8 @@ class PaymentService:
         " FROM payment p JOIN orders o ON o.order_id = p.order_id"
     )
 
+    # 결제 ID는 데이터 조회 키일 뿐 접근 권한을 증명하지 않습니다.
+    # 가맹점 단위 조회에서는 존재하지 않는 결제뿐 아니라 다른 가맹점의 결제 ID도 별도로 검증해야 합니다.
     def assert_owner(self, merchant_id: str, payment_id: int) -> None:
         """payment_id 가 merchant_id 의 거래가 아니면 '없는 거래'로 응답한다.
 
